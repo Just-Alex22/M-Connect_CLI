@@ -57,7 +57,7 @@ flowchart LR
 
 **`mconnect_cli.py`** es un cliente delgado. Arranca `engine.py` solo si no está corriendo, mantiene una conexión D-Bus persistente durante toda la sesión y traduce los comandos escritos en llamadas D-Bus. Dos comandos (el probe de `conectar` y el stream en vivo de `vigilar-dispositivo`) hablan directamente con el dispositivo por TCP en vez de pasar por el engine, un atajo deliberado mientras esa parte del diseño del engine sigue siendo básica.
 
-**La app de Android** corre `DeviceServer.kt`, un pequeño servidor TCP que responde a pedidos `get`/`set`/`file`/`watch`/`pair`/`unpair`, más un broadcast de identidad en segundo plano para que el engine la pueda descubrir. Leer info de multimedia y notificaciones requiere que el usuario le otorgue a la app el permiso especial de **Acceso a Notificaciones** de Android (el mismo requisito que tiene KDE Connect real).
+**La app de Android** corre `DeviceServer.kt`, un pequeño servidor TCP que responde a pedidos `get`/`set`/`file`/`watch`/`pair`/`unpair`/`ping`, más un broadcast de identidad en segundo plano para que el engine la pueda descubrir. Leer info de multimedia y notificaciones requiere que el usuario le otorgue a la app el permiso especial de **Acceso a Notificaciones** de Android (el mismo requisito que tiene KDE Connect real).
 
 ## Por qué D-Bus, por qué asyncio, por qué sin GLib
 
@@ -144,7 +144,7 @@ python3 engine.py
 | `descubrir`                                | Lista los dispositivos que se están anunciando en la red local.                                                              |
 | `conectar <ip>`                            | Se conecta por TLS, te muestra el fingerprint del dispositivo para que lo confirmes la primera vez y completa el emparejamiento mutuo: el teléfono pide su propia confirmación con el fingerprint de este PC. Recién entonces lo marca como dispositivo activo. |
 | `desvincular <ip>`                         | Le avisa al dispositivo para que deje de confiar en este PC y borra el emparejamiento local. Si el dispositivo no responde, igual se elimina de este lado y se avisa. |
-| `status <tema>`                            | Imprime información de estado y de depuración. Temas: `engine`, `emparejados`, `dispositivos` e `identidad`. |
+| `status <tema>`                            | Imprime información de estado y de depuración. Temas: `engine`, `red`, `emparejados`, `dispositivos`, `identidad` y `todo`; `status dispositivo <ip>` hace una comprobación completa de un dispositivo. |
 | `obtener-dispositivo <categoria> <campo>`  | Lee un valor del dispositivo conectado. Ver categorías abajo.                                                                    |
 | `ajustar-dispositivo <categoria> <valor>`  | Cambia algo en el dispositivo conectado. Ver categorías abajo.                                                                   |
 | `vigilar-dispositivo notificaciones`       | Muestra notificaciones nuevas en vivo a medida que llegan, hasta Ctrl+C. Se conecta directamente al dispositivo.                      |
@@ -259,6 +259,15 @@ Desvinculación (solo la atiende a PCs emparejadas):
 
 El dispositivo borra la huella del PC que envía la petición y nada más: ningún PC puede desvincular a otro. `desvincular` la envía automáticamente.
 
+Comprobación (solo la atiende a PCs emparejadas):
+
+```json
+→ {"type": "ping"}
+← {"type": "ping_result", "ok": true}
+```
+
+Sirve para verificar que el dispositivo confía en este PC: si no lo hace, responde `auth_result` como ante cualquier otro pedido. `status dispositivo` la envía automáticamente.
+
 ### Interfaz D-Bus del engine
  
 Nombre de bus `com.appleton.MConnect`, ruta de objeto `/com/appleton/MConnect/Engine`:
@@ -267,7 +276,7 @@ Nombre de bus `com.appleton.MConnect`, ruta de objeto `/com/appleton/MConnect/En
 |---|---|---|
 | `Discover` | `() → a(ss)` | Array de `(deviceName, address)` para los dispositivos conocidos actualmente |
 | `Exec` | `(address: s, command: s) → (iss)` | `(exit_code, stdout, stderr)`, solo PC-a-PC |
-| `DeviceGet` | `(address: s, category: s, field: s, extra: s) → s` | Devuelve un **string JSON** (evita por completo el tipado de structs de D-Bus — las formas de los resultados varían demasiado por categoría como para modelarlas como un struct fijo) |
+| `DeviceGet` | `(address: s, category: s, field: s, extra: s) → s` | Devuelve un **string JSON** (evita por completo el tipado de structs de D-Bus,las formas de los resultados varían demasiado por categoría como para modelarlas como un struct fijo) |
 | `DeviceSet` | `(address: s, category: s, value: s) → s` | Devuelve un string JSON, mismo motivo |
 | `DeviceFile` | `(address: s, local_path: s, subdir: s) → s` | Lee el archivo local, lo codifica en base64, lo reenvía; devuelve un string JSON |
 | `GetFingerprint` | `(address: s, port: i) → s` | Se conecta por TLS y devuelve un string JSON con el fingerprint del certificado del dispositivo (`{"ok": true, "fingerprint": "..."}`). El certificado queda pendiente en memoria unos 5 minutos para que `TrustDevice` lo guarde |
@@ -276,6 +285,7 @@ Nombre de bus `com.appleton.MConnect`, ruta de objeto `/com/appleton/MConnect/En
 | `PairDevice` | `(address: s) → s` | Le envía al teléfono la petición `pair` para que confíe en este PC y devuelve su respuesta como string JSON. El teléfono ya tiene que estar emparejado desde el lado del PC (`TrustDevice`). Espera hasta 75 segundos la confirmación del usuario en el teléfono |
 | `UnpairDevice` | `(address: s) → s` | Le envía al dispositivo la petición `unpair` y borra el emparejamiento local, aunque el dispositivo no responda. Devuelve un string JSON con `ok`, `notified` (si el dispositivo lo confirmó) y `error` (el motivo si no lo hizo) |
 | `GetStatus` | `() → s` | Devuelve un string JSON con el estado del engine: identificador y nombre del dispositivo local, PID, tiempo activo, estado de los puertos, dispositivos descubiertos, cantidad de emparejados, certificados pendientes y datos de depuración (versiones y esperas) |
+| `PingDevice` | `(address: s) → s` | Le envía al dispositivo la petición `ping` y devuelve su respuesta como string JSON. Sirve para comprobar que el dispositivo confía en este PC; si no, responde `auth_result`. Espera hasta 10 segundos |
  
 ---
 

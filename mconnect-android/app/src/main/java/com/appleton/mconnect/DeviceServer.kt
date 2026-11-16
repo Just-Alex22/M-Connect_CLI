@@ -80,6 +80,8 @@ class DeviceServer(private val context: Context) {
                     writer.println(handlePair(socket.inetAddress.hostAddress ?: "unknown", fingerprint).toString())
                 } else if (request.optString("type") == "unpair") {
                     writer.println(handleUnpair(fingerprint).toString())
+                } else if (request.optString("type") == "ping") {
+                    writer.println(okResult("ping_result").toString())
                 } else if (request.optString("type") == "watch") {
                     handleWatch(request.optString("category"), writer)
                 } else {

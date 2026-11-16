@@ -48,6 +48,7 @@ CLEANUP_INTERVAL_SECONDS = 2
 PENDING_CERTIFICATE_TTL_SECONDS = 300
 PAIR_RESPONSE_TIMEOUT_SECONDS = 75
 UNPAIR_TIMEOUT_SECONDS = 15
+PING_TIMEOUT_SECONDS = 10
 
 BUS_NAME = "com.appleton.MConnect"
 OBJECT_PATH = "/com/appleton/MConnect/Engine"
@@ -482,6 +483,10 @@ class EngineInterface(ServiceInterface):
     @method()
     async def UnpairDevice(self, address: "s") -> "s":
         return await unpair_device(address)
+
+    @method()
+    async def PingDevice(self, address: "s") -> "s":
+        return await _call_phone_device(address, {"type": "ping"}, PING_TIMEOUT_SECONDS)
 
     @method()
     def GetStatus(self) -> "s":

@@ -27,13 +27,14 @@ import asyncio
 import json
 import shutil
 import textwrap
+import re
 import subprocess
 import atexit
 import ssl
 
 from dbus_next.aio import MessageBus
 from identity import build_client_ssl_context, fingerprint_from_der, local_fingerprint, identity_info, IDENTITY_DIR
-from trust import is_trusted, trusted_addresses, list_trusted, TRUST_PATH
+from trust import is_trusted, trusted_addresses, list_trusted, get_trusted_fingerprint, has_trusted_certificate, TRUST_PATH
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory, InMemoryHistory
@@ -46,6 +47,8 @@ ENGINE_OBJECT_PATH = "/com/appleton/MConnect/Engine"
 ENGINE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine.py")
 ENGINE_LOG_PATH = os.path.expanduser("~/.mconnect_engine.log")
 HISTORY_PATH = os.path.expanduser("~/.mconnect_history")
+DISCOVERY_PORT = 17160
+EXEC_PORT = 17161
 PHONE_DEVICE_PORT = 17162
 MAN_INDENT = 7
 
@@ -181,6 +184,10 @@ class EngineClient:
 
     async def unpair_device(self, address):
         raw = await self._call("call_unpair_device", address)
+        return json.loads(raw)
+
+    async def ping_device(self, address):
+        raw = await self._call("call_ping_device", address)
         return json.loads(raw)
 
     async def get_status(self):
@@ -396,10 +403,10 @@ COMMAND_DOCS = {
         ],
     },
     "status": {
-        "synopsis": ["status <tema>"],
+        "synopsis": ["status <tema>", "status dispositivo <ip>"],
         "summary": "muestra el estado y datos de depuración",
         "description": [
-            "Imprime información de estado y de depuración de este PC, del engine y de los dispositivos. Los temas engine y dispositivos consultan al engine por D-Bus; emparejados e identidad leen los archivos locales, así que funcionan aunque el engine esté caído.",
+            "Imprime información de estado y de depuración de este PC, del engine, de la red y de los dispositivos. Los temas engine y dispositivos consultan al engine por D-Bus; emparejados, identidad y red leen el sistema local, así que funcionan aunque el engine esté caído. El tema dispositivo hace una comprobación completa de un dispositivo concreto.",
             "Después de correr status, TAB completa los temas.",
         ],
         "sections": [
@@ -407,15 +414,19 @@ COMMAND_DOCS = {
                 "TEMAS",
                 [
                     ("engine", "Información del engine, estado actual (puertos, dispositivos, tiempo activo) y datos de depuración."),
+                    ("red", "Interfaces, ruta por defecto y puertos locales, con un aviso si hay una VPN que pueda romper el descubrimiento."),
                     ("emparejados", "Dispositivos emparejados: dirección, fingerprint y si hay certificado guardado."),
                     ("dispositivos", "Dispositivos que el engine tiene descubiertos ahora mismo y si están emparejados."),
+                    ("dispositivo <ip>", "Comprueba un dispositivo: si es alcanzable por TLS, su fingerprint, el emparejamiento en este PC y si el dispositivo confía en este PC."),
                     ("identidad", "Identidad de este PC: id, fingerprint, vigencia del certificado y permisos de la clave."),
+                    ("todo", "Muestra engine, red, emparejados, dispositivos e identidad, uno detrás de otro."),
                 ],
             ),
         ],
         "examples": [
             ("status engine", "Muestra el estado y los datos de depuración del engine."),
-            ("status emparejados", "Lista los dispositivos emparejados."),
+            ("status dispositivo 192.168.1.57", "Diagnostica el emparejamiento con el dispositivo en 192.168.1.57."),
+            ("status todo", "Muestra todos los temas que no necesitan argumentos."),
         ],
     },
     "obtener-dispositivo": {
@@ -889,13 +900,230 @@ async def status_identity(args, state):
         print(colorize("La clave privada es legible por otros usuarios; restringe los permisos con chmod 600.", Palette.WARNING))
 
 
+VPN_INTERFACE_PREFIXES = ("tun", "tap", "wg", "ppp", "proton", "ipv6leakintrf", "nordlynx", "tailscale", "zt", "utun")
+
+
+def looks_like_vpn(name):
+    return name.startswith(VPN_INTERFACE_PREFIXES)
+
+
+def run_ip(arguments):
+    try:
+        result = subprocess.run(["ip", *arguments], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def read_interfaces(sys_dir="/sys/class/net"):
+    try:
+        names = sorted(os.listdir(sys_dir))
+    except OSError:
+        return []
+    interfaces = []
+    for name in names:
+        try:
+            with open(os.path.join(sys_dir, name, "operstate")) as f:
+                operstate = f.read().strip()
+        except OSError:
+            operstate = "unknown"
+        interfaces.append({"name": name, "state": operstate})
+    return interfaces
+
+
+def read_addresses(output):
+    addresses = {}
+    for line in (output or "").splitlines():
+        match = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\S+)", line)
+        if match:
+            addresses.setdefault(match.group(1), []).append(match.group(2))
+    return addresses
+
+
+def read_default_route(output):
+    routes = []
+    for line in (output or "").splitlines():
+        device = re.search(r"\bdev\s+(\S+)", line)
+        if not device:
+            continue
+        via = re.search(r"\bvia\s+(\S+)", line)
+        metric = re.search(r"\bmetric\s+(\d+)", line)
+        routes.append({
+            "device": device.group(1),
+            "via": via.group(1) if via else None,
+            "metric": int(metric.group(1)) if metric else 0,
+        })
+    return min(routes, key=lambda route: route["metric"]) if routes else None
+
+
+def listening_ports(protocol, proc_dir="/proc/net"):
+    ports = set()
+    for suffix in ("", "6"):
+        try:
+            with open(os.path.join(proc_dir, f"{protocol}{suffix}")) as f:
+                next(f)
+                for line in f:
+                    fields = line.split()
+                    if protocol == "tcp" and fields[3] != "0A":
+                        continue
+                    ports.add(int(fields[1].split(":")[1], 16))
+        except (OSError, StopIteration, IndexError, ValueError):
+            continue
+    return ports
+
+
+async def status_network(args, state):
+    if args:
+        print_usage("status")
+        return
+
+    addresses = read_addresses(run_ip(["-o", "-4", "addr", "show"]))
+    route = read_default_route(run_ip(["-o", "route", "show", "default"]))
+    interfaces = read_interfaces()
+    udp_ports = listening_ports("udp")
+    tcp_ports = listening_ports("tcp")
+
+    if route is None:
+        route_text = colorize("no hay ruta por defecto", Palette.WARNING)
+    else:
+        via = f" vía {route['via']}" if route["via"] else ""
+        route_text = f"{route['device']}{via}"
+
+    def port_label(is_open):
+        if is_open:
+            return colorize("[abierto]", Palette.SUCCESS)
+        return colorize("[cerrado]", Palette.ERROR)
+
+    print_status_section("Red", [
+        ("Ruta por defecto", route_text),
+        ("Broadcast de descubrimiento", "255.255.255.255 (sale por la ruta por defecto)"),
+        ("Descubrimiento", f"UDP {DISCOVERY_PORT} {port_label(DISCOVERY_PORT in udp_ports)}"),
+        ("Servidor exec", f"TCP {EXEC_PORT} {port_label(EXEC_PORT in tcp_ports)}"),
+    ])
+
+    rows = []
+    for interface in interfaces:
+        name = interface["name"]
+        ips = ", ".join(addresses.get(name, [])) or "sin IPv4"
+        note = colorize("  [parece VPN]", Palette.WARNING) if looks_like_vpn(name) else ""
+        rows.append((name, f"{interface['state']:<8} {ips}{note}"))
+    if rows:
+        print()
+        print_status_section("Interfaces", rows)
+
+    vpn_active = [
+        interface["name"] for interface in interfaces
+        if looks_like_vpn(interface["name"]) and interface["state"] in ("up", "unknown") and addresses.get(interface["name"])
+    ]
+    if route is not None and looks_like_vpn(route["device"]):
+        print()
+        print(colorize(
+            f"La ruta por defecto sale por {route['device']}, que parece una VPN. El descubrimiento usa broadcast y no suele atravesar una VPN: desactívala o excluye la red local.",
+            Palette.WARNING,
+        ))
+    elif vpn_active:
+        print()
+        print(colorize(
+            f"Hay interfaces que parecen VPN activas ({', '.join(vpn_active)}), aunque la ruta por defecto no pasa por ellas.",
+            Palette.MUTED,
+        ))
+
+
+async def status_device(args, state):
+    if len(args) != 1:
+        print_usage("status")
+        return
+
+    ip = args[0]
+    started = time.monotonic()
+    try:
+        result = await state["engine"].get_fingerprint(ip, PHONE_DEVICE_PORT)
+    except EngineUnavailable as e:
+        print_engine_unavailable(e)
+        return
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    title = f"Dispositivo {ip}"
+    if not result.get("ok"):
+        print_status_section(title, [
+            ("Alcanzable", colorize(f"no ({result.get('error', 'error desconocido')})", Palette.ERROR)),
+        ])
+        print(colorize("Revisa que la app esté abierta en el dispositivo, que ambos estén en la misma red y que no haya una VPN activa (status red).", Palette.MUTED))
+        return
+
+    presented = result["fingerprint"]
+    trusted = get_trusted_fingerprint(ip)
+    has_certificate = has_trusted_certificate(ip)
+    same_identity = trusted == presented
+
+    if trusted is None:
+        pairing = colorize("no emparejado en este PC", Palette.WARNING)
+    elif same_identity:
+        pairing = colorize("emparejado, la huella coincide", Palette.SUCCESS)
+    else:
+        pairing = colorize(f"la huella cambió (emparejada: {trusted})", Palette.ERROR)
+
+    device_trusts = None
+    device_trust_text = colorize("sin comprobar", Palette.MUTED)
+    if same_identity:
+        try:
+            ping = await state["engine"].ping_device(ip)
+        except EngineUnavailable as e:
+            print_engine_unavailable(e)
+            return
+        if ping.get("ok"):
+            device_trusts = True
+            device_trust_text = colorize("sí", Palette.SUCCESS)
+        elif ping.get("type") == "auth_result":
+            device_trusts = False
+            device_trust_text = colorize("no, el dispositivo no reconoce a este PC", Palette.ERROR)
+        else:
+            device_trust_text = colorize(f"no se pudo comprobar ({ping.get('error', 'error desconocido')})", Palette.WARNING)
+
+    print_status_section(title, [
+        ("Alcanzable", f"sí, TLS en el puerto {PHONE_DEVICE_PORT} ({elapsed_ms} ms)"),
+        ("Fingerprint presentado", presented),
+        ("Emparejamiento en este PC", pairing),
+        ("Certificado guardado", "sí" if has_certificate else "no"),
+        ("El dispositivo confía en este PC", device_trust_text),
+    ])
+    print()
+
+    if trusted is None:
+        print(colorize(f"Ejecuta conectar {ip} para emparejarlo.", Palette.WARNING))
+    elif not same_identity:
+        print(colorize(f"El dispositivo cambió de identidad. Ejecuta desvincular {ip} y luego conectar {ip}.", Palette.WARNING))
+    elif device_trusts is False:
+        print(colorize(f"Ejecuta conectar {ip} para repetir el emparejamiento.", Palette.WARNING))
+    elif not has_certificate:
+        print(colorize(f"Falta el certificado guardado. Ejecuta conectar {ip} para completarlo.", Palette.WARNING))
+    elif device_trusts:
+        print(colorize("Todo en orden: el dispositivo está listo para usarse.", Palette.SUCCESS))
+
+
+async def status_all(args, state):
+    if args:
+        print_usage("status")
+        return
+
+    topics = ("engine", "red", "emparejados", "dispositivos", "identidad")
+    for index, topic in enumerate(topics):
+        if index:
+            print()
+        await STATUS_HANDLERS[topic]([], state)
+
+
 STATUS_HANDLERS = {
     "engine": status_engine,
+    "red": status_network,
     "emparejados": status_paired,
     "dispositivos": status_devices,
+    "dispositivo": status_device,
     "identidad": status_identity,
+    "todo": status_all,
 }
-STATUS_TOPICS = list(STATUS_HANDLERS.keys())
 
 
 async def handle_status(args, state):
@@ -1180,6 +1408,9 @@ class CommandCompleter(Completer):
 
         if command == "status" and position == 0:
             return STATUS_TOPICS
+        
+        if command == "status" and position == 1 and completed[0] == "dispositivo":
+            return list(dict.fromkeys(trusted_addresses() + self.state.get("known_addresses", [])))
 
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor

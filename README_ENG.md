@@ -58,7 +58,7 @@ flowchart LR
 
 **`mconnect_cli.py`** is a thin client. It starts `engine.py` only if it isn't already running, keeps a persistent D-Bus connection open for the whole session, and translates typed commands into D-Bus calls. Two commands (the `conectar` probe and the live `vigilar-dispositivo` stream) talk directly to the phone over TCP instead of going through the engine, a deliberate shortcut while that part of the engine's design is still basic.
 
-**The Android app** runs `DeviceServer.kt`, a small TCP server that answers `get`/`set`/`file`/`watch`/`pair`/`unpair` requests, plus a background identity broadcast so the engine can discover it. Reading media and notification info requires the user to grant the app Android's special **Notification Access** permission (the same requirement the real KDE Connect has).
+**The Android app** runs `DeviceServer.kt`, a small TCP server that answers `get`/`set`/`file`/`watch`/`pair`/`unpair`/`ping` requests, plus a background identity broadcast so the engine can discover it. Reading media and notification info requires the user to grant the app Android's special **Notification Access** permission (the same requirement the real KDE Connect has).
 
 ## Why D-Bus, why asyncio, why no GLib
 
@@ -154,7 +154,7 @@ python3 engine.py
 | `limpiar`                                  | Clears the screen.                                                                                                           |
 | `salir`                                    | Exits the shell (Ctrl+C also works).                                                                                         |
 | `desvincular <ip>`                         | Tells the device to stop trusting this PC and deletes the local pairing. If the device does not answer, the pairing is still removed on this side and a warning is shown. |
-| `status <tema>`                            | Prints status and debugging information. Topics: `engine`, `emparejados`, `dispositivos` and `identidad`. |
+| `status <tema>`                            | Prints status and debugging information. Topics: `engine`, `red`, `emparejados`, `dispositivos`, `identidad` and `todo`; `status dispositivo <ip>` runs a full check of one device. |
 
 Press **Tab** at any time to autocomplete commands, categories, fields, values, and the IPs of known devices. **Up/Down** navigate the command history (stored in `~/.mconnect_history`). The first word of the line is only colored when it is a recognized command.
 
@@ -263,6 +263,15 @@ Unpairing (only served to paired PCs):
 
 The device deletes the fingerprint of the PC that sends the request and nothing else: no PC can unpair another one. `desvincular` sends it automatically.
 
+Check (only served to paired PCs):
+
+```json
+→ {"type": "ping"}
+← {"type": "ping_result", "ok": true}
+```
+
+It verifies that the device trusts this PC: if it does not, it replies with `auth_result` like for any other request. `status dispositivo` sends it automatically.
+
 ### Engine D-Bus interface
  
 Bus name `com.appleton.MConnect`, object path `/com/appleton/MConnect/Engine`:
@@ -280,6 +289,8 @@ Bus name `com.appleton.MConnect`, object path `/com/appleton/MConnect/Engine`:
 | `PairDevice` | `(address: s) → s` | Sends the phone the `pair` request so it trusts this PC and returns its reply as a JSON string. The phone must already be paired on the PC side (`TrustDevice`). Waits up to 75 seconds for the user's confirmation on the phone |
 | `UnpairDevice` | `(address: s) → s` | Sends the device the `unpair` request and deletes the local pairing even if the device does not answer. Returns a JSON string with `ok`, `notified` (whether the device confirmed) and `error` (the reason if it did not) |
 | `GetStatus` | `() → s` | Returns a JSON string with the engine status: local device id and name, PID, uptime, port status, discovered devices, number of paired devices, pending certificates and debugging data (versions and timeouts) |
+| `PingDevice` | `(address: s) → s` | Sends the device the `ping` request and returns its reply as a JSON string. Used to check that the device trusts this PC; if it does not, it replies with `auth_result`. Waits up to 10 seconds |
+
 ---
 
 
