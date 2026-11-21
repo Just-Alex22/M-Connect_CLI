@@ -214,7 +214,7 @@ async def ensure_engine(client):
         pass
 
     if not os.path.exists(ENGINE_SCRIPT):
-        print(colorize(f"No se encontró engine.py en {ENGINE_SCRIPT}, iniciálo manualmente", Palette.ERROR))
+        print(colorize(f"No se encontró engine.py en {ENGINE_SCRIPT}, inicialo manualmente", Palette.ERROR))
         return False
 
     log_file = open(ENGINE_LOG_PATH, "a")
@@ -384,6 +384,7 @@ COMMAND_DOCS = {
         "description": [
             f"Se conecta por TLS al puerto {PHONE_DEVICE_PORT} de <ip> (donde escucha la app M-Connect) y, la primera vez, muestra el fingerprint del dispositivo para que lo confirmes. Después completa el emparejamiento mutuo: el dispositivo pide su propia confirmación con el fingerprint de este PC.",
             "Recién entonces lo guarda como dispositivo activo. Su dirección se muestra en el prompt y la usan obtener-dispositivo y ajustar-dispositivo hasta que se seleccione otro. Si el dispositivo ya estaba emparejado, solo se verifica y se conecta.",
+            "Después de correr descubrir, TAB completa las direcciones encontradas.",
         ],
         "sections": [],
         "examples": [
@@ -644,7 +645,7 @@ async def complete_pairing(ip, state):
 
     if not result.get("ok"):
         print(colorize(f"El dispositivo no confió en este PC: {result.get('error', 'error desconocido')}", Palette.ERROR))
-        print(colorize("El emparejamiento quedó incompleto. Ejecutá conectar de nuevo para reintentar.", Palette.MUTED))
+        print(colorize("El emparejamiento quedó incompleto. Ejecuta conectar de nuevo para reintentar.", Palette.MUTED))
         return None
 
     return result.get("status", "paired")
@@ -1125,6 +1126,7 @@ STATUS_HANDLERS = {
     "todo": status_all,
 }
 
+STATUS_TOPICS = list(STATUS_HANDLERS.keys())
 
 async def handle_status(args, state):
     if not args or args[0] not in STATUS_HANDLERS:
@@ -1401,16 +1403,17 @@ class CommandCompleter(Completer):
 
         if command == "vigilar-dispositivo" and position == 0:
             return ["notificaciones"]
-        
+
         if command == "desvincular" and position == 0:
             return trusted_addresses()
-        return []
 
         if command == "status" and position == 0:
             return STATUS_TOPICS
-        
+
         if command == "status" and position == 1 and completed[0] == "dispositivo":
             return list(dict.fromkeys(trusted_addresses() + self.state.get("known_addresses", [])))
+
+        return []
 
     def get_completions(self, document, complete_event):
         text = document.text_before_cursor
