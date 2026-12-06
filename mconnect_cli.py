@@ -256,7 +256,7 @@ def get_python_version():
 
 def print_splash():
     clear_screen()
-    print(colorize("\nM-Connect CLI v0.0-demo", Palette.BOLD + Palette.TITLE))
+    print(colorize("\nM-Connect CLI v0.1", Palette.BOLD + Palette.TITLE))
     print(colorize("Copyright (C) 2025-2026 Appleton S.A. & Co.\n", Palette.MUTED))
     print(colorize("Código fuente: ", Palette.MUTED) + colorize("https://github.com/Just-Alex22/M-Connect_CLI", Palette.LINK))
     print(colorize("Documentación: ", Palette.MUTED) + colorize("https://github.com/Just-Alex22/M-Connect_CLI/wiki\n", Palette.LINK))
