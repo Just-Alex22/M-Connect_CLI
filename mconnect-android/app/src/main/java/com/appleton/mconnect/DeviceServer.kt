@@ -17,6 +17,7 @@ import android.os.Vibrator
 import android.provider.MediaStore
 import android.provider.Settings
 import android.util.Base64
+import android.util.Log
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -31,17 +32,28 @@ import java.io.InputStreamReader
 import java.io.PrintWriter
 import java.net.ServerSocket
 import java.net.Socket
+import javax.net.ssl.SSLServerSocket
 
 class DeviceServer(private val context: Context) {
 
     fun start(port: Int) {
         CoroutineScope(Dispatchers.IO).launch {
-            val serverSocket = ServerSocket(port)
+            val serverSocket = try {
+                val sslContext = Identity.buildServerSslContext(context)
+                (sslContext.serverSocketFactory.createServerSocket(port) as SSLServerSocket).apply {
+                    needClientAuth = true
+                }
+            } catch (e: Exception) {
+                Log.e("DeviceServer", "No se pudo arrancar el servidor TLS en el puerto $port", e)
+                return@launch
+            }
+
             while (isActive) {
                 try {
                     val client = serverSocket.accept()
                     launch { handleClient(client) }
                 } catch (e: Exception) {
+                    Log.e("DeviceServer", "Error aceptando una conexion", e)
                 }
             }
         }
@@ -50,23 +62,50 @@ class DeviceServer(private val context: Context) {
     private suspend fun handleClient(socket: Socket) {
         withContext(Dispatchers.IO) {
             try {
+                val fingerprint = Identity.peerFingerprint(socket)
+                Log.i("DeviceServer", "Cliente ${socket.inetAddress} con huella ${fingerprint ?: "sin certificado"}")
+
                 val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
                 val writer = PrintWriter(socket.getOutputStream(), true)
 
                 val line = reader.readLine() ?: return@withContext
                 val request = JSONObject(line)
 
-                if (request.optString("type") == "watch") {
+                if (request.optString("type") != "pair" && !isPaired(fingerprint)) {
+                    writer.println(errorResult("auth_result", "this computer is not paired with the device, run connect to pair it").toString())
+                    return@withContext
+                }
+
+                if (request.optString("type") == "pair") {
+                    writer.println(handlePair(socket.inetAddress.hostAddress ?: "unknown", fingerprint).toString())
+                } else if (request.optString("type") == "unpair") {
+                    writer.println(handleUnpair(fingerprint).toString())
+                } else if (request.optString("type") == "ping") {
+                    writer.println(okResult("ping_result").toString())
+                } else if (request.optString("type") == "watch") {
                     handleWatch(request.optString("category"), writer)
                 } else {
                     val response = handleRequest(request)
                     writer.println(response.toString())
                 }
             } catch (e: Exception) {
+                Log.e("DeviceServer", "Error manejando cliente ${socket.inetAddress}", e)
             } finally {
                 socket.close()
             }
         }
+    }
+
+    private fun handleUnpair(fingerprint: String?): JSONObject {
+        if (fingerprint == null) {
+            return errorResult("unpair_result", "client certificate required")
+        }
+        TrustStore.forget(context, fingerprint)
+        return okResult("unpair_result")
+    }
+
+    private fun isPaired(fingerprint: String?): Boolean {
+        return fingerprint != null && TrustStore.isTrusted(context, fingerprint)
     }
 
     private fun handleRequest(request: JSONObject): JSONObject {
@@ -78,6 +117,25 @@ class DeviceServer(private val context: Context) {
             "set" -> handleSet(category, request)
             "file" -> handleFile(request)
             else -> errorResult("get_result", "unknown request type")
+        }
+    }
+
+    private fun handlePair(address: String, fingerprint: String?): JSONObject {
+        if (fingerprint == null) {
+            return errorResult("pair_result", "client certificate required")
+        }
+        if (TrustStore.isTrusted(context, fingerprint)) {
+            return okResult("pair_result").put("status", "already_paired")
+        }
+        return when (PairingPrompt.request(address, fingerprint)) {
+            PairingPrompt.Answer.ACCEPTED -> {
+                TrustStore.trust(context, fingerprint)
+                okResult("pair_result").put("status", "paired")
+            }
+            PairingPrompt.Answer.REJECTED -> errorResult("pair_result", "pairing rejected on the phone")
+            PairingPrompt.Answer.TIMEOUT -> errorResult("pair_result", "pairing request timed out")
+            PairingPrompt.Answer.UNAVAILABLE -> errorResult("pair_result", "open the M-Connect app on the phone and try again")
+            PairingPrompt.Answer.BUSY -> errorResult("pair_result", "another pairing request is pending on the phone")
         }
     }
 

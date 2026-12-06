@@ -27,10 +27,14 @@ import asyncio
 import json
 import shutil
 import textwrap
+import re
 import subprocess
 import atexit
+import ssl
 
 from dbus_next.aio import MessageBus
+from identity import build_client_ssl_context, fingerprint_from_der, local_fingerprint, identity_info, IDENTITY_DIR
+from trust import is_trusted, trusted_addresses, list_trusted, get_trusted_fingerprint, has_trusted_certificate, TRUST_PATH
 from prompt_toolkit import PromptSession
 from prompt_toolkit.completion import Completer, Completion
 from prompt_toolkit.history import FileHistory, InMemoryHistory
@@ -43,6 +47,8 @@ ENGINE_OBJECT_PATH = "/com/appleton/MConnect/Engine"
 ENGINE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "engine.py")
 ENGINE_LOG_PATH = os.path.expanduser("~/.mconnect_engine.log")
 HISTORY_PATH = os.path.expanduser("~/.mconnect_history")
+DISCOVERY_PORT = 17160
+EXEC_PORT = 17161
 PHONE_DEVICE_PORT = 17162
 MAN_INDENT = 7
 
@@ -160,6 +166,33 @@ class EngineClient:
         raw = await self._call("call_device_file", address, local_path, subdir)
         return json.loads(raw)
 
+    async def get_fingerprint(self, address, port):
+        raw = await self._call("call_get_fingerprint", address, port)
+        return json.loads(raw)
+
+    async def get_trusted_fingerprint(self, address):
+        raw = await self._call("call_get_trusted_fingerprint", address)
+        return json.loads(raw).get("fingerprint")
+
+    async def trust_device(self, address, fingerprint):
+        raw = await self._call("call_trust_device", address, fingerprint)
+        return json.loads(raw)
+
+    async def pair_device(self, address):
+        raw = await self._call("call_pair_device", address)
+        return json.loads(raw)
+
+    async def unpair_device(self, address):
+        raw = await self._call("call_unpair_device", address)
+        return json.loads(raw)
+
+    async def ping_device(self, address):
+        raw = await self._call("call_ping_device", address)
+        return json.loads(raw)
+
+    async def get_status(self):
+        raw = await self._call("call_get_status")
+        return json.loads(raw)
 
 def stop_engine():
     global engine_process
@@ -181,7 +214,7 @@ async def ensure_engine(client):
         pass
 
     if not os.path.exists(ENGINE_SCRIPT):
-        print(colorize(f"No se encontró engine.py en {ENGINE_SCRIPT}, iniciálo manualmente", Palette.ERROR))
+        print(colorize(f"No se encontró engine.py en {ENGINE_SCRIPT}, inicialo manualmente", Palette.ERROR))
         return False
 
     log_file = open(ENGINE_LOG_PATH, "a")
@@ -207,16 +240,14 @@ async def ensure_engine(client):
     return False
 
 
-async def probe_device(address, port=PHONE_DEVICE_PORT, timeout=2.0):
-    try:
-        reader, writer = await asyncio.wait_for(
-            asyncio.open_connection(address, port), timeout=timeout
-        )
-        writer.close()
-        await writer.wait_closed()
-        return True
-    except (OSError, asyncio.TimeoutError):
-        return False
+async def confirm_fingerprint(ip, fingerprint):
+    print(colorize(f"Dispositivo nuevo en {ip}.", Palette.WARNING))
+    print(colorize(f"Fingerprint: {fingerprint}", Palette.TITLE))
+    print(colorize("Confirmá en el otro dispositivo que este fingerprint coincide antes de aceptar.", Palette.MUTED))
+
+    loop = asyncio.get_event_loop()
+    answer = await loop.run_in_executor(None, input, "¿Confiar en este dispositivo? [s/N] ")
+    return answer.strip().lower() in ("s", "si", "sí", "y", "yes")
 
 
 def get_python_version():
@@ -225,7 +256,7 @@ def get_python_version():
 
 def print_splash():
     clear_screen()
-    print(colorize("\nM-Connect CLI v0.0-demo", Palette.BOLD + Palette.TITLE))
+    print(colorize("\nM-Connect CLI v0.1", Palette.BOLD + Palette.TITLE))
     print(colorize("Copyright (C) 2025-2026 Appleton S.A. & Co.\n", Palette.MUTED))
     print(colorize("Código fuente: ", Palette.MUTED) + colorize("https://github.com/Just-Alex22/M-Connect_CLI", Palette.LINK))
     print(colorize("Documentación: ", Palette.MUTED) + colorize("https://github.com/Just-Alex22/M-Connect_CLI/wiki\n", Palette.LINK))
@@ -351,12 +382,52 @@ COMMAND_DOCS = {
         "synopsis": ["conectar <ip>"],
         "summary": "selecciona y verifica el dispositivo con el que hablan los comandos siguientes",
         "description": [
-            f"Verifica que <ip> sea realmente alcanzable en el puerto {PHONE_DEVICE_PORT} (donde escucha la app M-Connect), y recién ahí lo guarda como dispositivo activo. Su dirección se muestra en el prompt y la usan obtener-dispositivo y ajustar-dispositivo hasta que se seleccione otro.",
+            f"Se conecta por TLS al puerto {PHONE_DEVICE_PORT} de <ip> (donde escucha la app M-Connect) y, la primera vez, muestra el fingerprint del dispositivo para que lo confirmes. Después completa el emparejamiento mutuo: el dispositivo pide su propia confirmación con el fingerprint de este PC.",
+            "Recién entonces lo guarda como dispositivo activo. Su dirección se muestra en el prompt y la usan obtener-dispositivo y ajustar-dispositivo hasta que se seleccione otro. Si el dispositivo ya estaba emparejado, solo se verifica y se conecta.",
             "Después de correr descubrir, TAB completa las direcciones encontradas.",
         ],
         "sections": [],
         "examples": [
             ("conectar 192.168.1.57", "Conecta al dispositivo en 192.168.1.57."),
+        ],
+    },
+        "desvincular": {
+        "synopsis": ["desvincular <ip>"],
+        "summary": "elimina el emparejamiento con un dispositivo",
+        "description": [
+            "Le avisa al dispositivo para que deje de confiar en este PC y luego borra su fingerprint del almacén de confianza local. Si el dispositivo no responde, el emparejamiento se elimina igual de este lado y se avisa de que el otro sigue confiando hasta que se desvincule desde allí.",
+            "Para volver a usarlo hay que emparejarlo de nuevo con conectar. Si <ip> es el dispositivo activo, deja de estarlo. Después de correr desvincular, TAB completa las direcciones emparejadas.",
+        ],
+        "sections": [],
+        "examples": [
+            ("desvincular 192.168.1.57", "Elimina el emparejamiento con el dispositivo en 192.168.1.57."),
+        ],
+    },
+    "status": {
+        "synopsis": ["status <tema>", "status dispositivo <ip>"],
+        "summary": "muestra el estado y datos de depuración",
+        "description": [
+            "Imprime información de estado y de depuración de este PC, del engine, de la red y de los dispositivos. Los temas engine y dispositivos consultan al engine por D-Bus; emparejados, identidad y red leen el sistema local, así que funcionan aunque el engine esté caído. El tema dispositivo hace una comprobación completa de un dispositivo concreto.",
+            "Después de correr status, TAB completa los temas.",
+        ],
+        "sections": [
+            (
+                "TEMAS",
+                [
+                    ("engine", "Información del engine, estado actual (puertos, dispositivos, tiempo activo) y datos de depuración."),
+                    ("red", "Interfaces, ruta por defecto y puertos locales, con un aviso si hay una VPN que pueda romper el descubrimiento."),
+                    ("emparejados", "Dispositivos emparejados: dirección, fingerprint y si hay certificado guardado."),
+                    ("dispositivos", "Dispositivos que el engine tiene descubiertos ahora mismo y si están emparejados."),
+                    ("dispositivo <ip>", "Comprueba un dispositivo: si es alcanzable por TLS, su fingerprint, el emparejamiento en este PC y si el dispositivo confía en este PC."),
+                    ("identidad", "Identidad de este PC: id, fingerprint, vigencia del certificado y permisos de la clave."),
+                    ("todo", "Muestra engine, red, emparejados, dispositivos e identidad, uno detrás de otro."),
+                ],
+            ),
+        ],
+        "examples": [
+            ("status engine", "Muestra el estado y los datos de depuración del engine."),
+            ("status dispositivo 192.168.1.57", "Diagnostica el emparejamiento con el dispositivo en 192.168.1.57."),
+            ("status todo", "Muestra todos los temas que no necesitan argumentos."),
         ],
     },
     "obtener-dispositivo": {
@@ -562,6 +633,23 @@ async def handle_discover(args, state):
     rows = [[name, address, "disponible"] for name, address in devices]
     print_table(headers, rows)
 
+async def complete_pairing(ip, state):
+    print(colorize(f"Fingerprint de este PC: {local_fingerprint()}", Palette.TITLE))
+    print(colorize("Si el dispositivo pide confirmación, verifica que ese fingerprint coincida y acepta.", Palette.MUTED))
+
+    try:
+        result = await with_spinner("Esperando al dispositivo...", state["engine"].pair_device(ip))
+    except EngineUnavailable as e:
+        print_engine_unavailable(e)
+        return None
+
+    if not result.get("ok"):
+        print(colorize(f"El dispositivo no confió en este PC: {result.get('error', 'error desconocido')}", Palette.ERROR))
+        print(colorize("El emparejamiento quedó incompleto. Ejecuta conectar de nuevo para reintentar.", Palette.MUTED))
+        return None
+
+    return result.get("status", "paired")
+
 
 async def handle_connect(args, state):
     if len(args) != 1:
@@ -569,18 +657,483 @@ async def handle_connect(args, state):
         return
 
     ip = args[0]
-    reachable = await with_spinner(f"Conectando a {ip}...", probe_device(ip))
 
-    if not reachable:
+    try:
+        result = await with_spinner(
+            f"Conectando a {ip}...", state["engine"].get_fingerprint(ip, PHONE_DEVICE_PORT)
+        )
+    except EngineUnavailable as e:
+        print_engine_unavailable(e)
+        return
+
+    if not result.get("ok"):
         print(colorize(
-            f"No se pudo contactar a {ip} en el puerto {PHONE_DEVICE_PORT}, ¿está abierta la app M-Connect en el dispositivo?",
+            f"No se pudo contactar a {ip} en el puerto {PHONE_DEVICE_PORT}: {result.get('error', 'error desconocido')}",
             Palette.ERROR,
         ))
         return
 
-    state["connected_address"] = ip
-    print(colorize(f"Conectado a {ip}", Palette.SUCCESS))
+    fingerprint = result["fingerprint"]
+    trusted_fingerprint = await state["engine"].get_trusted_fingerprint(ip)
 
+    if trusted_fingerprint == fingerprint:
+        completed = await state["engine"].trust_device(ip, fingerprint)
+        if not completed.get("ok"):
+            print(colorize(
+                f"No se pudo guardar el certificado de {ip}: {completed.get('error', 'error desconocido')}",
+                Palette.ERROR,
+            ))
+            return
+        status = await complete_pairing(ip, state)
+        if status is None:
+            return
+        state["connected_address"] = ip
+        if status == "paired":
+            print(colorize(f"Emparejado y conectado a {ip}", Palette.SUCCESS))
+        else:
+            print(colorize(f"Conectado a {ip}", Palette.SUCCESS))
+        return
+
+    if trusted_fingerprint is not None:
+        print(colorize(f"¡ATENCIÓN! El fingerprint de {ip} cambió desde el último emparejamiento.", Palette.ERROR))
+        print(colorize(f"Fingerprint anterior: {trusted_fingerprint}", Palette.MUTED))
+        print(colorize(f"Fingerprint actual:   {fingerprint}", Palette.ERROR))
+        print(colorize("Esto puede significar un ataque, o simplemente que reinstalaste la app en el dispositivo.", Palette.MUTED))
+
+    confirmed = await confirm_fingerprint(ip, fingerprint)
+    if not confirmed:
+        print(colorize("Emparejamiento cancelado.", Palette.MUTED))
+        return
+
+    paired = await state["engine"].trust_device(ip, fingerprint)
+    if not paired.get("ok"):
+        print(colorize(
+            f"No se pudo emparejar con {ip}: {paired.get('error', 'error desconocido')}",
+            Palette.ERROR,
+        ))
+        return
+    status = await complete_pairing(ip, state)
+    if status is None:
+        return
+    state["connected_address"] = ip
+    print(colorize(f"Emparejado y conectado a {ip}", Palette.SUCCESS))
+
+
+async def handle_unpair(args, state):
+    if len(args) != 1:
+        print_usage("desvincular")
+        return
+
+    ip = args[0]
+
+    try:
+        result = await with_spinner(f"Desvinculando {ip}...", state["engine"].unpair_device(ip))
+    except EngineUnavailable as e:
+        print_engine_unavailable(e)
+        return
+
+    if not result.get("ok"):
+        print(colorize(f"No se pudo desvincular {ip}: {result.get('error', 'error desconocido')}", Palette.ERROR))
+        return
+
+    if state.get("connected_address") == ip:
+        state["connected_address"] = None
+
+    print(colorize(f"{ip} desvinculado.", Palette.SUCCESS))
+    if not result.get("notified"):
+        print(colorize(f"No se pudo avisar al dispositivo: {result.get('error', 'error desconocido')}", Palette.WARNING))
+        print(colorize("Este PC ya no confía en él, pero él seguirá confiando en este PC hasta que lo desvincules desde allí.", Palette.MUTED))
+
+def format_duration(total_seconds):
+    hours, remainder = divmod(int(total_seconds), 3600)
+    minutes, seconds = divmod(remainder, 60)
+    if hours:
+        return f"{hours} h {minutes} min {seconds} s"
+    if minutes:
+        return f"{minutes} min {seconds} s"
+    return f"{seconds} s"
+
+
+def print_status_section(title, rows):
+    print(colorize(title, Palette.TITLE))
+    width = max(len(label) for label, _ in rows)
+    for label, value in rows:
+        print(f"  {colorize(label.ljust(width), Palette.MUTED)}  {value}")
+
+
+def listening_label(listening):
+    if listening:
+        return colorize("[escuchando]", Palette.SUCCESS)
+    return colorize("[caído]", Palette.ERROR)
+
+
+def read_log_tail(path, lines=5):
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            f.seek(max(0, size - 4096))
+            chunk = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None, 0
+    return chunk.splitlines()[-lines:], size
+
+
+async def fetch_engine_status(state):
+    try:
+        return await state["engine"].get_status()
+    except EngineUnavailable as e:
+        print_engine_unavailable(e)
+        return None
+
+
+async def status_engine(args, state):
+    if args:
+        print_usage("status")
+        return
+
+    status = await fetch_engine_status(state)
+    if status is None:
+        return
+
+    discovery = status["discovery"]
+    exec_server = status["exec"]
+    print_status_section("Engine", [
+        ("Dispositivo local", f"{status['device_name']} ({status['device_id']})"),
+        ("Bus D-Bus", status["dbus_name"]),
+        ("PID", str(status["pid"])),
+        ("Activo hace", format_duration(status["uptime_seconds"])),
+        ("Descubrimiento", f"UDP {discovery['port']} {listening_label(discovery['listening'])}"),
+        ("Servidor exec", f"TCP {exec_server['port']} {listening_label(exec_server['listening'])}"),
+        ("Puerto de dispositivos", f"TCP {status['device_port']}"),
+        ("Dispositivos", f"{len(status['devices'])} descubiertos, {status['paired_count']} emparejados"),
+        ("Dispositivo activo", state.get("connected_address") or "ninguno"),
+    ])
+    print()
+
+    debug = status["debug"]
+    timeouts = debug["timeouts"]
+    log_lines, log_size = read_log_tail(ENGINE_LOG_PATH)
+    if log_lines is None:
+        log_info = f"{ENGINE_LOG_PATH} (no existe)"
+    else:
+        log_info = f"{ENGINE_LOG_PATH} ({log_size} bytes)"
+    print_status_section("Depuración", [
+        ("Python", debug["python"]),
+        ("Sistema", debug["platform"]),
+        ("dbus-next", debug["dbus_next"]),
+        ("cryptography", debug["cryptography"]),
+        ("Certificados pendientes", f"{status['pending_certificates']} (caducan a los {timeouts['pending_certificate_ttl']} s)"),
+        ("Anuncio de presencia", f"cada {timeouts['announce_interval']} s, expira a los {timeouts['device_timeout']} s sin señal"),
+        ("Esperas", f"emparejar {timeouts['pair_response']} s, desvincular {timeouts['unpair']} s"),
+        ("Identidad", IDENTITY_DIR),
+        ("Almacén de confianza", TRUST_PATH),
+        ("Log del engine", log_info),
+    ])
+    if log_lines:
+        print(colorize("  Últimas líneas del log", Palette.MUTED))
+        for line in log_lines:
+            print(f"    {line}")
+
+
+async def status_paired(args, state):
+    if args:
+        print_usage("status")
+        return
+
+    entries = list_trusted()
+    if not entries:
+        print(colorize("No hay dispositivos emparejados.", Palette.MUTED))
+        return
+
+    active = state.get("connected_address")
+    print(colorize("Dispositivos emparejados", Palette.TITLE))
+    for entry in entries:
+        marker = f" {colorize('[activo]', Palette.SUCCESS)}" if entry["address"] == active else ""
+        if entry["has_certificate"]:
+            certificate = "guardado"
+        else:
+            certificate = "falta (ejecuta conectar de nuevo para completarlo)"
+        print(f"  {entry['address']}{marker}")
+        print(f"    {colorize('Fingerprint', Palette.MUTED)}  {entry['fingerprint']}")
+        print(f"    {colorize('Certificado', Palette.MUTED)}  {certificate}")
+
+
+async def status_devices(args, state):
+    if args:
+        print_usage("status")
+        return
+
+    status = await fetch_engine_status(state)
+    if status is None:
+        return
+
+    devices = status["devices"]
+    if not devices:
+        print(colorize("El engine no tiene dispositivos descubiertos en este momento.", Palette.MUTED))
+        print(colorize("Si esperabas ver alguno, revisa que esté en la misma red y que no haya una VPN activa.", Palette.MUTED))
+        return
+
+    paired = set(trusted_addresses())
+    print(colorize("Dispositivos descubiertos", Palette.TITLE))
+    for device in devices:
+        if device["address"] in paired:
+            label = colorize("[emparejado]", Palette.SUCCESS)
+        else:
+            label = colorize("[sin emparejar]", Palette.MUTED)
+        print(f"  {device['name']}  {device['address']}  visto hace {device['seen_seconds_ago']} s  {label}")
+
+
+async def status_identity(args, state):
+    if args:
+        print_usage("status")
+        return
+
+    info = identity_info()
+    print_status_section("Identidad de este PC", [
+        ("ID del dispositivo", info["device_id"]),
+        ("Fingerprint", info["fingerprint"]),
+        ("Sujeto", info["subject"]),
+        ("Vigencia", f"{info['valid_from']} a {info['valid_until']}"),
+        ("Certificado", info["cert_path"]),
+        ("Clave privada", f"{info['key_path']} (permisos {info['key_mode']:03o})"),
+    ])
+    if info["key_mode"] & 0o077:
+        print(colorize("La clave privada es legible por otros usuarios; restringe los permisos con chmod 600.", Palette.WARNING))
+
+
+VPN_INTERFACE_PREFIXES = ("tun", "tap", "wg", "ppp", "proton", "ipv6leakintrf", "nordlynx", "tailscale", "zt", "utun")
+
+
+def looks_like_vpn(name):
+    return name.startswith(VPN_INTERFACE_PREFIXES)
+
+
+def run_ip(arguments):
+    try:
+        result = subprocess.run(["ip", *arguments], capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode != 0:
+        return None
+    return result.stdout
+
+
+def read_interfaces(sys_dir="/sys/class/net"):
+    try:
+        names = sorted(os.listdir(sys_dir))
+    except OSError:
+        return []
+    interfaces = []
+    for name in names:
+        try:
+            with open(os.path.join(sys_dir, name, "operstate")) as f:
+                operstate = f.read().strip()
+        except OSError:
+            operstate = "unknown"
+        interfaces.append({"name": name, "state": operstate})
+    return interfaces
+
+
+def read_addresses(output):
+    addresses = {}
+    for line in (output or "").splitlines():
+        match = re.match(r"^\d+:\s+(\S+)\s+inet\s+(\S+)", line)
+        if match:
+            addresses.setdefault(match.group(1), []).append(match.group(2))
+    return addresses
+
+
+def read_default_route(output):
+    routes = []
+    for line in (output or "").splitlines():
+        device = re.search(r"\bdev\s+(\S+)", line)
+        if not device:
+            continue
+        via = re.search(r"\bvia\s+(\S+)", line)
+        metric = re.search(r"\bmetric\s+(\d+)", line)
+        routes.append({
+            "device": device.group(1),
+            "via": via.group(1) if via else None,
+            "metric": int(metric.group(1)) if metric else 0,
+        })
+    return min(routes, key=lambda route: route["metric"]) if routes else None
+
+
+def listening_ports(protocol, proc_dir="/proc/net"):
+    ports = set()
+    for suffix in ("", "6"):
+        try:
+            with open(os.path.join(proc_dir, f"{protocol}{suffix}")) as f:
+                next(f)
+                for line in f:
+                    fields = line.split()
+                    if protocol == "tcp" and fields[3] != "0A":
+                        continue
+                    ports.add(int(fields[1].split(":")[1], 16))
+        except (OSError, StopIteration, IndexError, ValueError):
+            continue
+    return ports
+
+
+async def status_network(args, state):
+    if args:
+        print_usage("status")
+        return
+
+    addresses = read_addresses(run_ip(["-o", "-4", "addr", "show"]))
+    route = read_default_route(run_ip(["-o", "route", "show", "default"]))
+    interfaces = read_interfaces()
+    udp_ports = listening_ports("udp")
+    tcp_ports = listening_ports("tcp")
+
+    if route is None:
+        route_text = colorize("no hay ruta por defecto", Palette.WARNING)
+    else:
+        via = f" vía {route['via']}" if route["via"] else ""
+        route_text = f"{route['device']}{via}"
+
+    def port_label(is_open):
+        if is_open:
+            return colorize("[abierto]", Palette.SUCCESS)
+        return colorize("[cerrado]", Palette.ERROR)
+
+    print_status_section("Red", [
+        ("Ruta por defecto", route_text),
+        ("Broadcast de descubrimiento", "255.255.255.255 (sale por la ruta por defecto)"),
+        ("Descubrimiento", f"UDP {DISCOVERY_PORT} {port_label(DISCOVERY_PORT in udp_ports)}"),
+        ("Servidor exec", f"TCP {EXEC_PORT} {port_label(EXEC_PORT in tcp_ports)}"),
+    ])
+
+    rows = []
+    for interface in interfaces:
+        name = interface["name"]
+        ips = ", ".join(addresses.get(name, [])) or "sin IPv4"
+        note = colorize("  [parece VPN]", Palette.WARNING) if looks_like_vpn(name) else ""
+        rows.append((name, f"{interface['state']:<8} {ips}{note}"))
+    if rows:
+        print()
+        print_status_section("Interfaces", rows)
+
+    vpn_active = [
+        interface["name"] for interface in interfaces
+        if looks_like_vpn(interface["name"]) and interface["state"] in ("up", "unknown") and addresses.get(interface["name"])
+    ]
+    if route is not None and looks_like_vpn(route["device"]):
+        print()
+        print(colorize(
+            f"La ruta por defecto sale por {route['device']}, que parece una VPN. El descubrimiento usa broadcast y no suele atravesar una VPN: desactívala o excluye la red local.",
+            Palette.WARNING,
+        ))
+    elif vpn_active:
+        print()
+        print(colorize(
+            f"Hay interfaces que parecen VPN activas ({', '.join(vpn_active)}), aunque la ruta por defecto no pasa por ellas.",
+            Palette.MUTED,
+        ))
+
+
+async def status_device(args, state):
+    if len(args) != 1:
+        print_usage("status")
+        return
+
+    ip = args[0]
+    started = time.monotonic()
+    try:
+        result = await state["engine"].get_fingerprint(ip, PHONE_DEVICE_PORT)
+    except EngineUnavailable as e:
+        print_engine_unavailable(e)
+        return
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+
+    title = f"Dispositivo {ip}"
+    if not result.get("ok"):
+        print_status_section(title, [
+            ("Alcanzable", colorize(f"no ({result.get('error', 'error desconocido')})", Palette.ERROR)),
+        ])
+        print(colorize("Revisa que la app esté abierta en el dispositivo, que ambos estén en la misma red y que no haya una VPN activa (status red).", Palette.MUTED))
+        return
+
+    presented = result["fingerprint"]
+    trusted = get_trusted_fingerprint(ip)
+    has_certificate = has_trusted_certificate(ip)
+    same_identity = trusted == presented
+
+    if trusted is None:
+        pairing = colorize("no emparejado en este PC", Palette.WARNING)
+    elif same_identity:
+        pairing = colorize("emparejado, la huella coincide", Palette.SUCCESS)
+    else:
+        pairing = colorize(f"la huella cambió (emparejada: {trusted})", Palette.ERROR)
+
+    device_trusts = None
+    device_trust_text = colorize("sin comprobar", Palette.MUTED)
+    if same_identity:
+        try:
+            ping = await state["engine"].ping_device(ip)
+        except EngineUnavailable as e:
+            print_engine_unavailable(e)
+            return
+        if ping.get("ok"):
+            device_trusts = True
+            device_trust_text = colorize("sí", Palette.SUCCESS)
+        elif ping.get("type") == "auth_result":
+            device_trusts = False
+            device_trust_text = colorize("no, el dispositivo no reconoce a este PC", Palette.ERROR)
+        else:
+            device_trust_text = colorize(f"no se pudo comprobar ({ping.get('error', 'error desconocido')})", Palette.WARNING)
+
+    print_status_section(title, [
+        ("Alcanzable", f"sí, TLS en el puerto {PHONE_DEVICE_PORT} ({elapsed_ms} ms)"),
+        ("Fingerprint presentado", presented),
+        ("Emparejamiento en este PC", pairing),
+        ("Certificado guardado", "sí" if has_certificate else "no"),
+        ("El dispositivo confía en este PC", device_trust_text),
+    ])
+    print()
+
+    if trusted is None:
+        print(colorize(f"Ejecuta conectar {ip} para emparejarlo.", Palette.WARNING))
+    elif not same_identity:
+        print(colorize(f"El dispositivo cambió de identidad. Ejecuta desvincular {ip} y luego conectar {ip}.", Palette.WARNING))
+    elif device_trusts is False:
+        print(colorize(f"Ejecuta conectar {ip} para repetir el emparejamiento.", Palette.WARNING))
+    elif not has_certificate:
+        print(colorize(f"Falta el certificado guardado. Ejecuta conectar {ip} para completarlo.", Palette.WARNING))
+    elif device_trusts:
+        print(colorize("Todo en orden: el dispositivo está listo para usarse.", Palette.SUCCESS))
+
+
+async def status_all(args, state):
+    if args:
+        print_usage("status")
+        return
+
+    topics = ("engine", "red", "emparejados", "dispositivos", "identidad")
+    for index, topic in enumerate(topics):
+        if index:
+            print()
+        await STATUS_HANDLERS[topic]([], state)
+
+
+STATUS_HANDLERS = {
+    "engine": status_engine,
+    "red": status_network,
+    "emparejados": status_paired,
+    "dispositivos": status_devices,
+    "dispositivo": status_device,
+    "identidad": status_identity,
+    "todo": status_all,
+}
+
+STATUS_TOPICS = list(STATUS_HANDLERS.keys())
+
+async def handle_status(args, state):
+    if not args or args[0] not in STATUS_HANDLERS:
+        print_usage("status")
+        return
+
+    await STATUS_HANDLERS[args[0]](args[1:], state)
 
 async def handle_clear(args, state):
     clear_screen()
@@ -695,7 +1248,27 @@ async def handle_device_set(args, state):
 
 
 async def watch_notifications(address):
-    reader, writer = await asyncio.open_connection(address, PHONE_DEVICE_PORT)
+    try:
+        reader, writer = await asyncio.open_connection(
+            address, PHONE_DEVICE_PORT, ssl=build_client_ssl_context()
+        )
+    except (OSError, ssl.SSLError) as e:
+        print(colorize(f"No se pudo conectar: {e}", Palette.ERROR))
+        return
+
+    ssl_object = writer.get_extra_info("ssl_object")
+    der_cert = ssl_object.getpeercert(binary_form=True)
+    fingerprint = fingerprint_from_der(der_cert)
+
+    if not is_trusted(address, fingerprint):
+        writer.close()
+        await writer.wait_closed()
+        print(colorize(
+            f"{address} no está emparejado (fingerprint {fingerprint}). Usá 'conectar' primero.",
+            Palette.ERROR,
+        ))
+        return
+
     request = {"type": "watch", "category": "notifications"}
     writer.write((json.dumps(request) + "\n").encode("utf-8"))
     await writer.drain()
@@ -782,6 +1355,8 @@ HANDLERS = {
     "enviar-archivo": handle_file_send,
     "limpiar": handle_clear,
     "salir": handle_exit,
+    "desvincular": handle_unpair,
+    "status": handle_status,
 }
 
 
@@ -828,6 +1403,15 @@ class CommandCompleter(Completer):
 
         if command == "vigilar-dispositivo" and position == 0:
             return ["notificaciones"]
+
+        if command == "desvincular" and position == 0:
+            return trusted_addresses()
+
+        if command == "status" and position == 0:
+            return STATUS_TOPICS
+
+        if command == "status" and position == 1 and completed[0] == "dispositivo":
+            return list(dict.fromkeys(trusted_addresses() + self.state.get("known_addresses", [])))
 
         return []
 

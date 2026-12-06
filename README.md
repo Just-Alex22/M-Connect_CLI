@@ -1,4 +1,4 @@
-> [!NOTE]
+> [!TIP]
 > To read the English version of this document, click [here](README_ENG.md).
 
 ---
@@ -13,7 +13,7 @@
 **M-Connect** ("Musen" + "Connect" - *musen* 無線 es japonés para "inalámbrico") es una CLi diseñada para ser simple, bonita y liviana. Este proyecto no busca ser una alternativa a programas como KDE Connect o una continuación del proyecto Y-Connect, sino una base sólida que se puede usar para proyectos de este estilo en el futuro: un daemon de PC, un cliente de línea de comandos y una app de Android que permiten que una computadora y un móvil se descubran en la red local y se hablen entre sí. 
 
 > [!CAUTION]
-> Este proyecto se encuentra en desarrollo; su funcionamiento puede cambiar con el tiempo. Este programa no cuenta con autenticación ni emparejamiento en ningún canal; lee [Limitaciones y seguridad conocidas](#limitaciones-y-seguridad-conocidas) antes de usar esto en algo que no sea una red local de confianza.
+> Este proyecto se encuentra en desarrollo; su funcionamiento puede cambiar con el tiempo. El dispositivo solo atiende a PCs emparejadas, pero el servidor `exec` de la PC todavía no autentica a quien se conecta; lee [Limitaciones y seguridad conocidas](#limitaciones-y-seguridad-conocidas) antes de usar esto en algo que no sea una red local de confianza.
 
 ---
 
@@ -55,9 +55,9 @@ flowchart LR
 
 **`engine.py`** es el daemon que hace el trabajo de red real: anuncia esta PC en la red local, escucha otros dispositivos, corre un servidor de exec para control PC-a-PC, y reenvía pedidos de `device-get`/`device-set`/archivos a un celular conectado. Expone todo esto por **D-Bus** (nombre de bus `com.appleton.MConnect`, ruta de objeto `/com/appleton/MConnect/Engine`) para que cualquier cliente, esta CLI o una futura GUI pueda manejarlo sin reimplementar nada de la red.
 
-**`mconnect_cli.py`** es un cliente delgado. Arranca `engine.py` solo si no está corriendo, mantiene una conexión D-Bus persistente durante toda la sesión y traduce los comandos escritos en llamadas D-Bus. Dos comandos (el probe de `conectar` y el stream en vivo de `vigilar-dispositivo`) hablan directamente con el celular por TCP en vez de pasar por el engine, un atajo deliberado mientras esa parte del diseño del engine sigue siendo básica.
+**`mconnect_cli.py`** es un cliente delgado. Arranca `engine.py` solo si no está corriendo, mantiene una conexión D-Bus persistente durante toda la sesión y traduce los comandos escritos en llamadas D-Bus. Dos comandos (el probe de `conectar` y el stream en vivo de `vigilar-dispositivo`) hablan directamente con el dispositivo por TCP en vez de pasar por el engine, un atajo deliberado mientras esa parte del diseño del engine sigue siendo básica.
 
-**La app de Android** corre `DeviceServer.kt`, un pequeño servidor TCP que responde a pedidos `get`/`set`/`file`/`watch`, más un broadcast de identidad en segundo plano para que el engine la pueda descubrir. Leer info de multimedia y notificaciones requiere que el usuario le otorgue a la app el permiso especial de **Acceso a Notificaciones** de Android (el mismo requisito que tiene KDE Connect real).
+**La app de Android** corre `DeviceServer.kt`, un pequeño servidor TCP que responde a pedidos `get`/`set`/`file`/`watch`/`pair`/`unpair`/`ping`, más un broadcast de identidad en segundo plano para que el engine la pueda descubrir. Leer info de multimedia y notificaciones requiere que el usuario le otorgue a la app el permiso especial de **Acceso a Notificaciones** de Android (el mismo requisito que tiene KDE Connect real).
 
 ## Por qué D-Bus, por qué asyncio, por qué sin GLib
 
@@ -99,24 +99,24 @@ Una sesión  de bus de D-Bus corriendo (estándar en cualquier escritorio Linux;
 
 - Android 7.0 (API 24) o superior para correr la app en lo absoluto
 - **Android 10 (API 29) o superior** para `enviar-archivo` (usa la API de almacenamiento con alcance `MediaStore`: no hay fallback para versiones más viejas)
-- La misma red WiFi que la PC, con el **aislamiento de clientes/AP desactivado** en el router (el aislamiento bloquea por completo el broadcast UDP de descubrimiento: esto trabó varias pruebas tempranas)
+- La misma red WiFi que la PC, con el **aislamiento de clientes/AP desactivado** en el router 
 - Acceso a Notificaciones otorgado a la app (`Ajustes > Apps > M-Connect > Acceso a notificaciones`, o el botón dentro de la app) para cualquier cosa bajo `multimedia` o `notificaciones`
 
 ---
 
 # Primeros pasos
 
-2. Compila e instala la app de Android desde `mconnect-android/` en tu móvil (Android Studio; necesita acceso real a internet para Gradle/Maven, así que no se puede compilar en un entorno aislado).
+1. Compila e instala la app de Android desde `mconnect-android/` en tu móvil.
 
-4. Abrí la app una vez para que empiece a anunciarse y a escuchar en el puerto de control del dispositivo.
+2. Abrí la app una vez para que empiece a anunciarse y a escuchar en el puerto de control del dispositivo.
 
-6. En la PC, simplemente ejecuta la CLI; la app arranca `engine.py` automáticamente:
+3. En la PC, simplemente ejecuta la CLI; la app arranca `engine.py` automáticamente:
 
    ```bash
    python3 mconnect_cli.py
    ```
 
-8. Dentro de la shell:
+4. Dentro de la shell:
 
    ```
    ❯ descubrir
@@ -142,7 +142,9 @@ python3 engine.py
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------- |
 | `ayuda [comando]`                          | Ayuda estilo man page. Sin argumentos, lista todos los comandos; `ayuda <comando>` muestra la página completa de ese comando. |
 | `descubrir`                                | Lista los dispositivos que se están anunciando en la red local.                                                              |
-| `conectar <ip>`                            | Verifica que el dispositivo sea realmente alcanzable (prueba el puerto TCP 17162) antes de marcarlo como dispositivo activo. |
+| `conectar <ip>`                            | Se conecta por TLS, te muestra el fingerprint del dispositivo para que lo confirmes la primera vez y completa el emparejamiento mutuo: el teléfono pide su propia confirmación con el fingerprint de este PC. Recién entonces lo marca como dispositivo activo. |
+| `desvincular <ip>`                         | Le avisa al dispositivo para que deje de confiar en este PC y borra el emparejamiento local. Si el dispositivo no responde, igual se elimina de este lado y se avisa. |
+| `status <tema>`                            | Imprime información de estado y de depuración. Temas: `engine`, `red`, `emparejados`, `dispositivos`, `identidad` y `todo`; `status dispositivo <ip>` hace una comprobación completa de un dispositivo. |
 | `obtener-dispositivo <categoria> <campo>`  | Lee un valor del dispositivo conectado. Ver categorías abajo.                                                                    |
 | `ajustar-dispositivo <categoria> <valor>`  | Cambia algo en el dispositivo conectado. Ver categorías abajo.                                                                   |
 | `vigilar-dispositivo notificaciones`       | Muestra notificaciones nuevas en vivo a medida que llegan, hasta Ctrl+C. Se conecta directamente al dispositivo.                      |
@@ -175,13 +177,14 @@ Presiona **Tab** en cualquier momento para autocompletar comandos, categorías, 
 
 # Referencia del protocolo
  
-> **Nota:** el protocolo que viaja por la red sigue en **inglés**, aunque los comandos de la CLI estén en español, la app de Android ya está compilada esperando estas palabras exactas (`"battery"`, `"volume"`, etc.). La CLI traduce internamente lo que escribes al protocolo antes de mandarlo.
+> [!NOTE]
+> El protocolo que viaja por la red sigue en **inglés**, aunque los comandos de la CLI estén en español, la app de Android ya está compilada esperando estas palabras exactas (`"battery"`, `"volume"`, etc.). La CLI traduce internamente lo que escribes al protocolo antes de mandarlo.
  
 Todos los mensajes van como **JSON delimitado por saltos de línea**, un objeto JSON por línea, sin prefijos de longitud salvo el payload en base64 de `enviar-archivo`, que va inline en su propia línea.
  
 ### Descubrimiento: broadcast UDP, puerto `17160`
  
-Cada participante (engines de PC y la app del celular por igual) lo transmite cada 2 segundos, y escucha lo mismo de los demás:
+Cada participante (engines de PC y la app Android por igual) lo transmite cada 2 segundos, y escucha lo mismo de los demás:
  
 ```json
 {"type": "identity", "deviceId": "<uuid>", "deviceName": "<hostname o modelo>", "port": <puerto-de-control>}
@@ -202,6 +205,14 @@ Solo corre **entre engines** (PC↔PC); el celular no tiene servidor de exec, po
  
 ### Control del celular desde la PC: TCP, puerto `17162` (`DeviceServer.kt`)
  
+El canal va cifrado con TLS y exige certificado de cliente. Salvo `pair`, todo pedido solo se atiende si la huella del certificado del PC está emparejada; en caso contrario el dispositivo responde y cierra la conexión:
+
+La app del dispositivo también usa este puerto para ejecutar comandos en la PC (el campo de comando de la pantalla principal). Presenta su certificado como cliente y, antes de enviar nada, comprueba que la huella del certificado del PC esté entre sus emparejados; si alguna de las dos partes no confía en la otra, la conexión se rechaza y la app muestra el motivo.
+
+```json
+← {"type": "auth_result", "ok": false, "error": "this computer is not paired with the device, run connect to pair it"}
+```
+
 `get`/`set` de un solo viaje:
  
 ```json
@@ -232,6 +243,33 @@ Transferencia de archivos (contenido codificado en base64 inline: simple, pero n
  
 Los archivos terminan en `Download/M-Connect/<subcarpeta>/` (o `Download/M-Connect/` sin subcarpeta) vía la API `MediaStore` de Android.
  
+Emparejamiento (el dispositivo le pide confirmación al usuario, así que la respuesta puede tardar hasta 60 segundos):
+
+```json
+→ {"type": "pair"}
+← {"type": "pair_result", "ok": true, "status": "paired"}
+```
+
+El dispositivo toma el certificado del PC del propio handshake TLS (el PC lo presenta como certificado de cliente), muestra su huella en un diálogo y solo la guarda si el usuario acepta. `status` es `"already_paired"` si esa huella ya estaba emparejada. Ante cualquier fallo, `ok` es `false` y `error` explica la causa: el usuario rechazó, venció el tiempo de espera, la app no está abierta en el dispositivo o ya hay otra solicitud pendiente. `conectar` lo envía automáticamente al final del emparejamiento.
+
+Desvinculación (solo la atiende a PCs emparejadas):
+
+```json
+→ {"type": "unpair"}
+← {"type": "unpair_result", "ok": true}
+```
+
+El dispositivo borra la huella del PC que envía la petición y nada más: ningún PC puede desvincular a otro. `desvincular` la envía automáticamente.
+
+Comprobación (solo la atiende a PCs emparejadas):
+
+```json
+→ {"type": "ping"}
+← {"type": "ping_result", "ok": true}
+```
+
+Sirve para verificar que el dispositivo confía en este PC: si no lo hace, responde `auth_result` como ante cualquier otro pedido. `status dispositivo` la envía automáticamente.
+
 ### Interfaz D-Bus del engine
  
 Nombre de bus `com.appleton.MConnect`, ruta de objeto `/com/appleton/MConnect/Engine`:
@@ -240,9 +278,16 @@ Nombre de bus `com.appleton.MConnect`, ruta de objeto `/com/appleton/MConnect/En
 |---|---|---|
 | `Discover` | `() → a(ss)` | Array de `(deviceName, address)` para los dispositivos conocidos actualmente |
 | `Exec` | `(address: s, command: s) → (iss)` | `(exit_code, stdout, stderr)`, solo PC-a-PC |
-| `DeviceGet` | `(address: s, category: s, field: s, extra: s) → s` | Devuelve un **string JSON** (evita por completo el tipado de structs de D-Bus — las formas de los resultados varían demasiado por categoría como para modelarlas como un struct fijo) |
+| `DeviceGet` | `(address: s, category: s, field: s, extra: s) → s` | Devuelve un **string JSON** (evita por completo el tipado de structs de D-Bus,las formas de los resultados varían demasiado por categoría como para modelarlas como un struct fijo) |
 | `DeviceSet` | `(address: s, category: s, value: s) → s` | Devuelve un string JSON, mismo motivo |
 | `DeviceFile` | `(address: s, local_path: s, subdir: s) → s` | Lee el archivo local, lo codifica en base64, lo reenvía; devuelve un string JSON |
+| `GetFingerprint` | `(address: s, port: i) → s` | Se conecta por TLS y devuelve un string JSON con el fingerprint del certificado del dispositivo (`{"ok": true, "fingerprint": "..."}`). El certificado queda pendiente en memoria unos 5 minutos para que `TrustDevice` lo guarde |
+| `TrustDevice` | `(address: s, fingerprint: s) → s` | Empareja el dispositivo: guarda su fingerprint y su certificado completo. Requiere un `GetFingerprint` previo para la misma dirección y el mismo fingerprint; si no hay certificado pendiente devuelve `{"ok": false, "error": "..."}` |
+| `GetTrustedFingerprint` | `(address: s) → s` | Devuelve un string JSON con el fingerprint emparejado de esa dirección (`null` si no hay ninguno) |
+| `PairDevice` | `(address: s) → s` | Le envía al teléfono la petición `pair` para que confíe en este PC y devuelve su respuesta como string JSON. El teléfono ya tiene que estar emparejado desde el lado del PC (`TrustDevice`). Espera hasta 75 segundos la confirmación del usuario en el teléfono |
+| `UnpairDevice` | `(address: s) → s` | Le envía al dispositivo la petición `unpair` y borra el emparejamiento local, aunque el dispositivo no responda. Devuelve un string JSON con `ok`, `notified` (si el dispositivo lo confirmó) y `error` (el motivo si no lo hizo) |
+| `GetStatus` | `() → s` | Devuelve un string JSON con el estado del engine: identificador y nombre del dispositivo local, PID, tiempo activo, estado de los puertos, dispositivos descubiertos, cantidad de emparejados, certificados pendientes y datos de depuración (versiones y esperas) |
+| `PingDevice` | `(address: s) → s` | Le envía al dispositivo la petición `ping` y devuelve su respuesta como string JSON. Sirve para comprobar que el dispositivo confía en este PC; si no, responde `auth_result`. Espera hasta 10 segundos |
  
 ---
 
@@ -251,9 +296,9 @@ Nombre de bus `com.appleton.MConnect`, ruta de objeto `/com/appleton/MConnect/En
  
 Son carencias registradas, no descuidos: léelas antes de usar esto en algo que no sea una LAN de confianza:
  
-- **No hay autenticación ni emparejamiento en ningún canal.** Cualquier dispositivo en la red local puede ahora mismo llamar a `exec` en una PC corriendo `engine.py`, o mandar pedidos `device-get`/`device-set` a un celular corriendo la app. No existe todavía un equivalente al emparejamiento con certificados TLS de KDE Connect u otras apps. **No expongas esto más allá de una red local de confianza.**
+- **El servidor `exec` de la PC (puerto 17161) todavía no autentica a quien se conecta.** El dispositivo ya exige emparejamiento (TLS con certificado de cliente y confirmación del usuario en ambos lados), pero cualquier equipo de la red local que hable TLS puede llamar a `exec` en una PC corriendo `engine.py`. **No expongas esto más allá de una red local de confianza.** 
 - **La transferencia de archivos es base64 sobre una línea JSON**, lo cual es simple pero infla el tamaño en ~33% y mantiene el archivo completo en memoria en ambos lados. Está bien para prototipar; un protocolo binario con prefijo de longitud sería el arreglo real para archivos grandes.
-- **`engine.py` no está autenticado ni aislado por la naturaleza de la función de exec**, tratá cualquier máquina que lo corra como alcanzable y controlable por cualquier otra cosa en el mismo segmento de LAN.
+- **`engine.py` no está autenticado ni aislado por la naturaleza de la función de exec**, trata cualquier máquina que lo corra como alcanzable y controlable por cualquier otra cosa en el mismo segmento de LAN.
 ---
  
 ## Licencia
