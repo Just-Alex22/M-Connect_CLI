@@ -207,6 +207,8 @@ Solo corre **entre engines** (PC↔PC); el celular no tiene servidor de exec, po
  
 El canal va cifrado con TLS y exige certificado de cliente. Salvo `pair`, todo pedido solo se atiende si la huella del certificado del PC está emparejada; en caso contrario el dispositivo responde y cierra la conexión:
 
+La app del dispositivo también usa este puerto para ejecutar comandos en la PC (el campo de comando de la pantalla principal). Presenta su certificado como cliente y, antes de enviar nada, comprueba que la huella del certificado del PC esté entre sus emparejados; si alguna de las dos partes no confía en la otra, la conexión se rechaza y la app muestra el motivo.
+
 ```json
 ← {"type": "auth_result", "ok": false, "error": "this computer is not paired with the device, run connect to pair it"}
 ```

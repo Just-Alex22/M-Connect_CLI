@@ -21,6 +21,7 @@ import java.security.cert.X509Certificate
 import java.security.spec.PKCS8EncodedKeySpec
 import java.util.Date
 import java.util.UUID
+import javax.net.ssl.KeyManager
 import javax.net.ssl.KeyManagerFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLPeerUnverifiedException
@@ -41,6 +42,21 @@ object Identity {
 
         override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
             throw CertificateException("Este contexto solo acepta conexiones entrantes")
+        }
+
+        override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+    }
+
+    private fun pinnedServerTrustManager(context: Context) = object : X509TrustManager {
+        override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {
+            throw CertificateException("Este contexto solo realiza conexiones salientes")
+        }
+
+        override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
+            val fingerprint = certFingerprint(chain[0])
+            if (!TrustStore.isTrusted(context, fingerprint)) {
+                throw CertificateException("El PC no esta emparejado (huella $fingerprint)")
+            }
         }
 
         override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
@@ -101,7 +117,7 @@ object Identity {
         return digest.joinToString(":") { String.format("%02X", it.toInt() and 0xFF) }
     }
 
-    fun buildServerSslContext(context: Context): SSLContext {
+    private fun keyManagers(context: Context): Array<KeyManager> {
         val (privateKey, cert) = loadOrCreateIdentity(context)
 
         val keyStore = KeyStore.getInstance("PKCS12")
@@ -111,9 +127,18 @@ object Identity {
 
         val keyManagerFactory = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm())
         keyManagerFactory.init(keyStore, password)
+        return keyManagerFactory.keyManagers
+    }
 
+    fun buildServerSslContext(context: Context): SSLContext {
         val sslContext = SSLContext.getInstance("TLS")
-        sslContext.init(keyManagerFactory.keyManagers, arrayOf<TrustManager>(acceptAnyClientCertificate), null)
+        sslContext.init(keyManagers(context), arrayOf<TrustManager>(acceptAnyClientCertificate), null)
+        return sslContext
+    }
+
+    fun buildClientSslContext(context: Context): SSLContext {
+        val sslContext = SSLContext.getInstance("TLS")
+        sslContext.init(keyManagers(context), arrayOf<TrustManager>(pinnedServerTrustManager(context)), null)
         return sslContext
     }
 

@@ -211,6 +211,8 @@ It only runs **between engines** (PC↔PC); the phone has no exec server, by des
 
 The channel is encrypted with TLS and requires a client certificate. Except for `pair`, every request is only served if the PC certificate fingerprint is paired; otherwise the device replies and closes the connection:
 
+The device app also uses this port to run commands on the PC (the command field on the main screen). It presents its certificate as a client and, before sending anything, checks that the PC certificate fingerprint is among its paired PCs; if either side does not trust the other, the connection is rejected and the app shows the reason.
+
 ```json
 ← {"type": "auth_result", "ok": false, "error": "this computer is not paired with the device, run connect to pair it"}
 ```

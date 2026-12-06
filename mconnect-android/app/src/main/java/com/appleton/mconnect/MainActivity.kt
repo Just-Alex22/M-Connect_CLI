@@ -23,9 +23,9 @@ import java.io.PrintWriter
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
-import java.net.Socket
 import java.net.SocketException
 import java.util.UUID
+import javax.net.ssl.SSLException
 
 data class Device(val id: String, val name: String, val address: String)
 
@@ -222,7 +222,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun execCommand(ip: String, command: String): String {
         return try {
-            val socket = Socket(ip, execPort)
+            val socket = Identity.buildClientSslContext(applicationContext).socketFactory.createSocket(ip, execPort)
             val writer = PrintWriter(socket.getOutputStream(), true)
             val reader = BufferedReader(InputStreamReader(socket.getInputStream()))
 
@@ -244,6 +244,8 @@ class MainActivity : AppCompatActivity() {
             val stderr = response.optString("stderr", "")
 
             "exit_code: $exitCode\n\nstdout:\n$stdout\nstderr:\n$stderr"
+        } catch (e: SSLException) {
+            "Could not establish a trusted connection with the PC (are they paired?): ${e.message}"
         } catch (e: Exception) {
             "Error: ${e.message}"
         }
